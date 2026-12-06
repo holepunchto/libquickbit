@@ -5,6 +5,7 @@ list(APPEND tests
   find-first-indexed
   find-last
   find-last-indexed
+  find-random
   get
   index-fill
   index-fill-aligned
