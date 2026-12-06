@@ -71,4 +71,10 @@ if(PROJECT_IS_TOP_LEVEL)
   enable_testing()
 
   add_subdirectory(test)
+
+  option(QUICKBIT_BENCH "Build the benchmarks" OFF)
+
+  if(QUICKBIT_BENCH)
+    add_subdirectory(bench)
+  endif()
 endif()

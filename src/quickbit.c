@@ -6,12 +6,122 @@
 
 #include "../include/quickbit.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 static inline bool
 quickbit__get_unchecked(const quickbit_t field, uint64_t bit) {
   uint64_t offset = bit & 7;
   uint64_t i = bit / 8;
 
   return (field[i] & (1 << offset)) != 0;
+}
+
+// Index of the lowest set bit. `x` must be non-zero.
+static inline int
+quickbit__ctz64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long r;
+#if defined(_M_X64) || defined(_M_ARM64)
+  _BitScanForward64(&r, x);
+#else
+  if (_BitScanForward(&r, (unsigned long) x)) return (int) r;
+  _BitScanForward(&r, (unsigned long) (x >> 32));
+  r += 32;
+#endif
+  return (int) r;
+#else
+  return __builtin_ctzll(x);
+#endif
+}
+
+// Index of the highest set bit. `x` must be non-zero.
+static inline int
+quickbit__msb64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long r;
+#if defined(_M_X64) || defined(_M_ARM64)
+  _BitScanReverse64(&r, x);
+#else
+  if (_BitScanReverse(&r, (unsigned long) (x >> 32))) return (int) r + 32;
+  _BitScanReverse(&r, (unsigned long) x);
+#endif
+  return (int) r;
+#else
+  return 63 - __builtin_clzll(x);
+#endif
+}
+
+// Load the 64 bits starting at byte `byte` as a word where bit k is field bit
+// `byte * 8 + k`, regardless of host byte order. Bytes past `len` read as zero.
+static inline uint64_t
+quickbit__load_u64(const quickbit_t field, size_t len, size_t byte) {
+  uint64_t word = 0;
+
+  if (byte + 8 <= len) {
+    memcpy(&word, &field[byte], 8);
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    word = __builtin_bswap64(word);
+#endif
+  } else {
+    for (size_t k = 0; byte + k < len; k++) {
+      word |= (uint64_t) field[byte + k] << (k * 8);
+    }
+  }
+
+  return word;
+}
+
+// Find the first bit equal to `value` in [start, end), scanning a word at a
+// time. Requires 0 <= start and end <= len * 8.
+static inline int64_t
+quickbit__find_first_in(const quickbit_t field, size_t len, bool value, int64_t start, int64_t end) {
+  int64_t i = start;
+
+  while (i < end) {
+    int64_t base = i & ~(int64_t) 63;
+
+    uint64_t word = quickbit__load_u64(field, len, (size_t) base / 8);
+
+    if (!value) word = ~word;
+
+    word &= ~(uint64_t) 0 << (i - base);
+
+    if (end - base < 64) word &= ((uint64_t) 1 << (end - base)) - 1;
+
+    if (word) return base + quickbit__ctz64(word);
+
+    i = base + 64;
+  }
+
+  return -1;
+}
+
+// Find the last bit equal to `value` in [start, end], scanning a word at a
+// time. Requires 0 <= start and end < len * 8.
+static inline int64_t
+quickbit__find_last_in(const quickbit_t field, size_t len, bool value, int64_t start, int64_t end) {
+  int64_t i = end;
+
+  while (i >= start) {
+    int64_t base = i & ~(int64_t) 63;
+
+    uint64_t word = quickbit__load_u64(field, len, (size_t) base / 8);
+
+    if (!value) word = ~word;
+
+    if (i - base < 63) word &= ((uint64_t) 1 << (i - base + 1)) - 1;
+
+    if (start > base) word &= ~(uint64_t) 0 << (start - base);
+
+    if (word) return base + quickbit__msb64(word);
+
+    i = base - 1;
+  }
+
+  return -1;
 }
 
 bool
@@ -136,9 +246,18 @@ quickbit_find_first(const quickbit_t field, size_t len, bool value, int64_t posi
 
   int64_t i = position;
 
-  while ((i & 127) != 0 && i < n) {
+  if ((i & 127) != 0) {
+    // Fast path for the common case of the very first bit matching, such as
+    // when iterating from a previous result.
     if (quickbit__get_unchecked(field, i) == value) return i;
-    i++;
+
+    int64_t end = (i | 127) + 1;
+    if (end > n) end = n;
+
+    int64_t result = quickbit__find_first_in(field, len, value, i + 1, end);
+    if (result != -1) return result;
+
+    i = end;
   }
 
   while (i + 127 < n) {
@@ -156,10 +275,7 @@ quickbit_find_first(const quickbit_t field, size_t len, bool value, int64_t posi
     i += 128;
   }
 
-  while (i < n) {
-    if (quickbit__get_unchecked(field, i) == value) return i;
-    i++;
-  }
+  if (i < n) return quickbit__find_first_in(field, len, value, i, n);
 
   return -1;
 }
@@ -174,9 +290,17 @@ quickbit_find_last(const quickbit_t field, size_t len, bool value, int64_t posit
 
   int64_t i = position;
 
-  while ((i & 127) != 127 && i >= 0) {
+  if ((i & 127) != 127) {
+    // Fast path for the common case of the very first bit matching, such as
+    // when iterating from a previous result.
     if (quickbit__get_unchecked(field, i) == value) return i;
-    i--;
+
+    int64_t start = i & ~(int64_t) 127;
+
+    int64_t result = quickbit__find_last_in(field, len, value, start, i - 1);
+    if (result != -1) return result;
+
+    i = start - 1;
   }
 
   while (i - 127 >= 0) {
@@ -194,10 +318,7 @@ quickbit_find_last(const quickbit_t field, size_t len, bool value, int64_t posit
     i -= 128;
   }
 
-  while (i >= 0) {
-    if (quickbit__get_unchecked(field, i) == value) return i;
-    i--;
-  }
+  if (i >= 0) return quickbit__find_last_in(field, len, value, 0, i);
 
   return -1;
 }
